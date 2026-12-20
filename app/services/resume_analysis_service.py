@@ -1,4 +1,5 @@
 import json
+import re
 
 from app.services.ai_service import gemini_service
 
@@ -59,7 +60,21 @@ Do not include explanations outside JSON.
                 prompt
             )
 
-            resume_data = json.loads(ai_response)
+            cleaned_response = ai_response.strip()
+
+            cleaned_response = re.sub(
+                r"^```(?:json)?\\s*|\\s*```$",
+                "",
+                cleaned_response,
+                flags=re.IGNORECASE,
+            )
+
+            resume_data = json.loads(cleaned_response)
+
+            if not isinstance(resume_data, dict):
+                raise ValueError(
+                    "Resume analysis must return a JSON object."
+                )
 
             required_fields = [
                 "education",
@@ -77,11 +92,6 @@ Do not include explanations outside JSON.
                     raise ValueError(
                         f"Missing resume field: {field}"
                     )
-
-            if not isinstance(resume_data, dict):
-                raise ValueError(
-                    "Resume analysis must return a JSON object."
-                )
 
             for field in required_fields:
 

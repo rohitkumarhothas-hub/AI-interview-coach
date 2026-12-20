@@ -1,5 +1,4 @@
 from io import BytesIO
-from pathlib import Path
 
 from pypdf import PdfReader
 from docx import Document
@@ -7,82 +6,81 @@ from docx import Document
 
 class ResumeParser:
 
-    @staticmethod
-    def extract_from_pdf(file_bytes: bytes) -> str:
-        """Extract text from a PDF resume."""
-
+    def extract_from_pdf(self, file_bytes: bytes) -> str:
         try:
-            pdf_file = BytesIO(file_bytes)
-            reader = PdfReader(pdf_file)
+            reader = PdfReader(BytesIO(file_bytes))
 
-            extracted_text = []
+            text = []
 
             for page in reader.pages:
                 page_text = page.extract_text() or ""
-                extracted_text.append(page_text)
+                if page_text.strip():
+                    text.append(page_text)
 
-            return "\n".join(extracted_text).strip()
+            return "\n".join(text).strip()
 
         except Exception as error:
             raise ValueError(
                 f"Unable to read PDF resume: {error}"
             ) from error
 
-    @staticmethod
-    def extract_from_docx(file_bytes: bytes) -> str:
-        """Extract text from a DOCX resume."""
-
+    def extract_from_docx(self, file_bytes: bytes) -> str:
         try:
-            docx_file = BytesIO(file_bytes)
-            document = Document(docx_file)
+            document = Document(BytesIO(file_bytes))
 
-            extracted_text = []
+            text = []
 
             for paragraph in document.paragraphs:
                 if paragraph.text.strip():
-                    extracted_text.append(paragraph.text.strip())
+                    text.append(paragraph.text.strip())
 
-            # Extract text from tables as well
             for table in document.tables:
                 for row in table.rows:
-                    for cell in row.cells:
-                        if cell.text.strip():
-                            extracted_text.append(cell.text.strip())
+                    row_text = [
+                        cell.text.strip()
+                        for cell in row.cells
+                        if cell.text.strip()
+                    ]
 
-            return "\n".join(extracted_text).strip()
+                    if row_text:
+                        text.append(" | ".join(row_text))
+
+            return "\n".join(text).strip()
 
         except Exception as error:
             raise ValueError(
                 f"Unable to read DOCX resume: {error}"
             ) from error
 
-    @classmethod
-    def extract_text(cls, filename: str, file_bytes: bytes) -> str:
-        """Identify the file type and extract resume text."""
+    def extract_text(
+        self,
+        filename: str,
+        file_bytes: bytes
+    ) -> str:
 
         if not file_bytes:
             raise ValueError("Uploaded resume is empty.")
 
-        extension = Path(filename).suffix.lower()
+        filename = filename.lower()
 
-        if extension == ".pdf":
-            resume_text = cls.extract_from_pdf(file_bytes)
+        if filename.endswith(".pdf"):
+            text = self.extract_from_pdf(file_bytes)
 
-        elif extension == ".docx":
-            resume_text = cls.extract_from_docx(file_bytes)
+        elif filename.endswith(".docx"):
+            text = self.extract_from_docx(file_bytes)
 
         else:
             raise ValueError(
-                "Unsupported resume format. Upload PDF or DOCX."
+                "Unsupported file format. Upload PDF or DOCX."
             )
 
-        if not resume_text.strip():
+        if not text or len(text.strip()) < 50:
             raise ValueError(
-                "No readable text found in the resume. "
-                "The file may be scanned or image-based."
+                "Could not extract sufficient text from resume. "
+                "Please upload a readable PDF or DOCX file."
             )
 
-        return resume_text
+        return text
 
 
 resume_parser = ResumeParser()

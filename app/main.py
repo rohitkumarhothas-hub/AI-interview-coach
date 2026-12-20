@@ -6,12 +6,14 @@ from app.api.questions import router as questions_router
 
 app = FastAPI(
     title="PMX AI Interview Coach",
-    description="AI-powered personalised technical interview question generation engine.",
-    version="1.0.0"
+    description=(
+        "AI-powered personalised technical "
+        "interview question generation engine."
+    ),
+    version="2.0.0"
 )
 
 
-# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -21,7 +23,6 @@ app.add_middleware(
 )
 
 
-# Register API routers
 app.include_router(questions_router)
 
 

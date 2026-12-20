@@ -1,0 +1,115 @@
+import time
+import random
+
+from google import genai
+from google.genai import types
+
+from app.core.config import (
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    validate_gemini_config
+)
+
+
+class GeminiAIService:
+
+    MAX_RETRIES = 4
+    INITIAL_RETRY_DELAY = 2
+    MAX_RETRY_DELAY = 15
+
+    def __init__(self):
+
+        validate_gemini_config()
+
+        self.client = genai.Client(
+            api_key=GEMINI_API_KEY
+        )
+
+        self.model = GEMINI_MODEL
+
+    def generate_content(self, prompt: str) -> str:
+
+        for attempt in range(1, self.MAX_RETRIES + 1):
+
+            try:
+
+                print(
+                    f"\nGemini API Request: "
+                    f"{attempt}/{self.MAX_RETRIES}"
+                )
+
+                print(f"Using model: {self.model}")
+
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.3
+                    )
+                )
+
+                if not response.text:
+
+                    raise ValueError(
+                        "Gemini returned an empty response."
+                    )
+
+                print(
+                    "Gemini response generated successfully."
+                )
+
+                return response.text.strip()
+
+            except Exception as error:
+
+                error_message = str(error).upper()
+
+                temporary_errors = [
+                    "503",
+                    "UNAVAILABLE",
+                    "429",
+                    "RESOURCE_EXHAUSTED",
+                    "500",
+                    "INTERNAL",
+                    "502",
+                    "504",
+                    "DEADLINE_EXCEEDED"
+                ]
+
+                is_temporary = any(
+                    error_code in error_message
+                    for error_code in temporary_errors
+                )
+
+                if not is_temporary:
+
+                    raise RuntimeError(
+                        f"Gemini generation failed: {error}"
+                    ) from error
+
+                if attempt == self.MAX_RETRIES:
+
+                    raise RuntimeError(
+                        f"Gemini service unavailable after "
+                        f"{self.MAX_RETRIES} attempts. "
+                        f"Please try again later. "
+                        f"Original error: {error}"
+                    ) from error
+
+                delay = min(
+                    self.INITIAL_RETRY_DELAY * (2 ** (attempt - 1)),
+                    self.MAX_RETRY_DELAY
+                )
+
+                delay += random.uniform(0, 1)
+
+                print(
+                    f"Temporary Gemini error detected. "
+                    f"Retrying in {delay:.2f} seconds..."
+                )
+
+                time.sleep(delay)
+
+
+gemini_service = GeminiAIService()

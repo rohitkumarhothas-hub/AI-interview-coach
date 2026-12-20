@@ -1,0 +1,298 @@
+import json
+import re
+import logging
+from typing import Any
+
+from app.services.ai_service import gemini_service
+
+
+logger = logging.getLogger(__name__)
+
+
+class ProjectAnalysisService:
+    """
+    Extracts detailed, resume-supported project evidence using Gemini.
+
+    No fixed project names, role taxonomy, or hardcoded technology lists.
+    Only information supported by the candidate's resume should be returned.
+    """
+
+    PROJECT_FIELDS = [
+        "project_name",
+        "purpose",
+        "description",
+        "technologies",
+        "features",
+        "candidate_contributions",
+        "implementation_details",
+        "apis",
+        "databases",
+        "challenges",
+    ]
+
+    @staticmethod
+    def _parse_json(response: str) -> dict:
+        response = response.strip()
+
+        response = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            response,
+            flags=re.IGNORECASE,
+        )
+
+        data = json.loads(response)
+
+        if not isinstance(data, dict):
+            raise ValueError("Project analysis returned invalid JSON.")
+
+        return data
+
+    @staticmethod
+    def _clean_text(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+
+        return value.strip()
+
+    @classmethod
+    def _clean_list(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+
+        result = []
+        seen = set()
+
+        for item in value:
+            if isinstance(item, dict):
+                item = (
+                    item.get("name")
+                    or item.get("description")
+                    or item.get("technology")
+                    or ""
+                )
+
+            if not isinstance(item, str):
+                continue
+
+            item = item.strip()
+
+            if item and item.lower() not in seen:
+                result.append(item)
+                seen.add(item.lower())
+
+        return result
+
+    @classmethod
+    def _normalize_project(cls, project: Any) -> dict | None:
+        if not isinstance(project, dict):
+            return None
+
+        normalized = {
+            "project_name": cls._clean_text(
+                project.get("project_name")
+            ),
+            "purpose": cls._clean_text(
+                project.get("purpose")
+            ),
+            "description": cls._clean_text(
+                project.get("description")
+            ),
+            "technologies": cls._clean_list(
+                project.get("technologies")
+            ),
+            "features": cls._clean_list(
+                project.get("features")
+            ),
+            "candidate_contributions": cls._clean_list(
+                project.get("candidate_contributions")
+            ),
+            "implementation_details": cls._clean_list(
+                project.get("implementation_details")
+            ),
+            "apis": cls._clean_list(
+                project.get("apis")
+            ),
+            "databases": cls._clean_list(
+                project.get("databases")
+            ),
+            "challenges": cls._clean_list(
+                project.get("challenges")
+            ),
+        }
+
+        # Do not retain empty or unidentified project records.
+        if not normalized["project_name"] and not any(
+            normalized[field]
+            for field in cls.PROJECT_FIELDS
+            if field != "project_name"
+        ):
+            return None
+
+        return normalized
+
+    @classmethod
+    def _normalize_projects(cls, projects: Any) -> list[dict]:
+        if not isinstance(projects, list):
+            return []
+
+        result = []
+        seen = set()
+
+        for project in projects:
+            normalized = cls._normalize_project(project)
+
+            if not normalized:
+                continue
+
+            identity = (
+                normalized["project_name"]
+                or normalized["description"]
+            ).lower()
+
+            if identity in seen:
+                continue
+
+            result.append(normalized)
+            seen.add(identity)
+
+        return result
+
+    @classmethod
+    def _merge_projects(
+        cls,
+        extracted_projects: list[dict],
+        existing_projects: list[dict],
+    ) -> list[dict]:
+        """
+        Preserve existing resume-analysis evidence while enriching it
+        with detailed project-analysis results.
+        """
+        merged = []
+        used = set()
+
+        for project in extracted_projects + existing_projects:
+            normalized = cls._normalize_project(project)
+
+            if not normalized:
+                continue
+
+            identity = (
+                normalized["project_name"]
+                or normalized["description"]
+            ).lower()
+
+            if identity in used:
+                continue
+
+            merged.append(normalized)
+            used.add(identity)
+
+        return merged
+
+    def analyze_projects(
+        self,
+        resume_text: str,
+        resume_data: dict | None = None,
+    ) -> dict:
+        """
+        Extract detailed project evidence from the original resume.
+
+        If Gemini project analysis fails, existing resume-analysis
+        projects are retained so question generation can continue.
+        """
+        resume_data = resume_data or {}
+
+        existing_projects = self._normalize_projects(
+            resume_data.get("projects", [])
+        )
+
+        prompt = f"""
+You are an expert technical resume analyst.
+
+Your task is to identify and analyse the candidate's actual projects
+from the resume.
+
+ORIGINAL RESUME:
+{resume_text}
+
+EXISTING STRUCTURED RESUME DATA:
+{json.dumps(resume_data, ensure_ascii=False)}
+
+IMPORTANT RULES:
+
+1. Use the original resume as the primary source of evidence.
+2. Identify only projects explicitly mentioned in the resume.
+3. Never invent project names, features, technologies, APIs,
+   databases, responsibilities, or implementation details.
+4. Do not convert ordinary job responsibilities into projects.
+5. Extract the candidate's own contribution only when the resume
+   provides evidence of that contribution.
+6. Technologies must be explicitly mentioned or clearly supported
+   by the project description.
+7. If a detail is unavailable, return an empty string or empty list.
+8. Keep project descriptions concise and technically accurate.
+9. Include academic, personal, internship, and professional projects
+   when they are explicitly documented.
+10. Do not create duplicate project entries.
+11. Return valid JSON only. Do not include markdown.
+
+Return this exact JSON structure:
+
+{{
+  "projects": [
+    {{
+      "project_name": "",
+      "purpose": "",
+      "description": "",
+      "technologies": [],
+      "features": [],
+      "candidate_contributions": [],
+      "implementation_details": [],
+      "apis": [],
+      "databases": [],
+      "challenges": []
+    }}
+  ]
+}}
+
+If the resume contains no identifiable projects, return:
+{{"projects": []}}
+"""
+
+        try:
+            response = gemini_service.generate_content(prompt)
+            data = self._parse_json(response)
+
+            extracted_projects = self._normalize_projects(
+                data.get("projects", [])
+            )
+
+            final_projects = self._merge_projects(
+                extracted_projects,
+                existing_projects,
+            )
+
+            return {
+                "total_projects": len(final_projects),
+                "projects": final_projects,
+                "analysis_status": "completed",
+            }
+
+        except Exception:
+            logger.exception(
+                "Project analysis failed. Retaining existing resume projects."
+            )
+
+            return {
+                "total_projects": len(existing_projects),
+                "projects": existing_projects,
+                "analysis_status": (
+                    "fallback_existing_resume_projects"
+                    if existing_projects
+                    else "unavailable"
+                ),
+            }
+
+
+project_analysis_service = ProjectAnalysisService()

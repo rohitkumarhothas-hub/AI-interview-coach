@@ -1,0 +1,211 @@
+import os
+import time
+
+from google import genai
+from google.genai import types
+
+from app.core.config import (
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    validate_gemini_config,
+)
+
+
+class GeminiAIService:
+
+    # One attempt per model. Move to the next model if one fails.
+    MAX_RETRIES_PER_MODEL = 2
+
+    # Maximum request timeout: 30 seconds.
+    REQUEST_TIMEOUT_MS = 45000
+
+    TEMPORARY_ERROR_CODES = (
+        "503",
+        "UNAVAILABLE",
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "500",
+        "INTERNAL",
+        "502",
+        "504",
+        "DEADLINE_EXCEEDED",
+        "408",
+        "TIMEOUT",
+    )
+
+    MODEL_NOT_FOUND_CODES = (
+        "404",
+        "NOT_FOUND",
+        "MODEL_NOT_FOUND",
+    )
+
+    def __init__(self):
+
+        validate_gemini_config()
+
+        self.client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(
+                timeout=self.REQUEST_TIMEOUT_MS,
+            ),
+        )
+
+        self.model = GEMINI_MODEL
+
+        fallback_models = os.getenv(
+            "GEMINI_FALLBACK_MODELS",
+            "gemini-3.8-flash,gemini-3.5-flash",
+        )
+
+        configured_fallbacks = [
+            model.strip()
+            for model in fallback_models.split(",")
+            if model.strip()
+        ]
+
+        self.models = list(
+            dict.fromkeys(
+                [self.model] + configured_fallbacks
+            )
+        )
+
+        print("\nGemini AI service initialized.")
+        print(f"Primary model: {self.model}")
+        print(f"Fallback models: {configured_fallbacks}")
+        print(
+            f"Request timeout: "
+            f"{self.REQUEST_TIMEOUT_MS / 1000:.0f} seconds"
+        )
+        print("Retry strategy: One retry per model.")
+
+    def _is_temporary_error(self, message: str) -> bool:
+
+        return any(
+            code in message
+            for code in self.TEMPORARY_ERROR_CODES
+        )
+
+    def _is_model_not_found(self, message: str) -> bool:
+
+        return any(
+            code in message
+            for code in self.MODEL_NOT_FOUND_CODES
+        )
+
+    def generate_content(self, prompt: str) -> str:
+
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(
+                "Gemini prompt cannot be empty."
+            )
+
+        errors = []
+
+        for model_index, model_name in enumerate(self.models):
+
+            print(
+                f"\nTrying Gemini model "
+                f"{model_index + 1}/{len(self.models)}: "
+                f"{model_name}"
+            )
+
+            try:
+
+                print(
+                    f"Sending Gemini request "
+                    f"(timeout: "
+                    f"{self.REQUEST_TIMEOUT_MS / 1000:.0f}s)..."
+                )
+
+                request_started = time.perf_counter()
+
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.3,
+                        ),
+                    )
+                finally:
+                    elapsed = time.perf_counter() - request_started
+
+                    print(
+                        f"GEMINI_REQUEST_TIMING: "
+                        f"{model_name}: {elapsed:.2f}s"
+                    )
+
+                if not response.text or not response.text.strip():
+                    raise ValueError(
+                        f"Gemini model {model_name} "
+                        "returned an empty response."
+                    )
+
+                self.model = model_name
+
+                print(
+                    f"SUCCESS: Gemini response generated "
+                    f"using {model_name}."
+                )
+
+                return response.text.strip()
+
+            except Exception as error:
+
+                error_message = str(error)
+                normalized_error = error_message.upper()
+
+                errors.append(
+                    f"{model_name}: {error_message}"
+                )
+
+                temporary = self._is_temporary_error(
+                    normalized_error
+                )
+
+                model_missing = self._is_model_not_found(
+                    normalized_error
+                )
+
+                if not temporary and not model_missing:
+                    raise RuntimeError(
+                        f"Gemini request failed using "
+                        f"{model_name}: {error_message}"
+                    ) from error
+
+                print(
+                    f"Gemini model {model_name} failed: "
+                    f"{error_message}"
+                )
+
+                if attempt < self.MAX_RETRIES_PER_MODEL and temporary:
+                    delay = 1.5 * attempt
+
+                    print(
+                        f"Retrying {model_name} in {delay:.1f} seconds..."
+                    )
+
+                    time.sleep(delay)
+                    continue
+
+                break
+
+            if model_index < len(self.models) - 1:
+                print(
+                    f"Switching to "
+                    f"{self.models[model_index + 1]}..."
+                )
+
+        error_summary = "\n".join(errors)
+
+        raise RuntimeError(
+            "All configured Gemini models failed. "
+            "This may be due to temporary API availability, "
+            "quota, model access, or timeout issues.\n"
+            f"Models attempted: {', '.join(self.models)}\n"
+            f"Recent errors:\n{error_summary}"
+        )
+
+
+gemini_service = GeminiAIService()

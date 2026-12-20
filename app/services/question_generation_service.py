@@ -1,37 +1,1163 @@
 import json
-from pydantic import ValidationError
+import re
+from pathlib import Path
+from collections import Counter
 
 from app.models.schemas import (
+    Question,
+    QuestionCategory,
+    Difficulty,
+    QuestionType,
     QuestionGenerationRequest,
-    QuestionGenerationResponse
+    QuestionGenerationResponse,
 )
 
 from app.services.ai_service import gemini_service
 from app.services.resume_analysis_service import resume_analysis_service
+from app.services.project_analysis_service import project_analysis_service
+from app.services.role_analysis_service import role_analysis_service
+from app.services.topic_selection_service import topic_selection_service
 
 
-class QuestionGenerationService:
+MAX_GENERATION_ATTEMPTS = 3
 
-    MAX_RETRIES = 3
+CATEGORY_COUNTS = {
+    QuestionCategory.FUNDAMENTALS: 3,
+    QuestionCategory.INTERMEDIATE: 5,
+    QuestionCategory.SCENARIO_BASED: 2,
+}
 
-    def build_prompt(
-        self,
-        request: QuestionGenerationRequest,
-        resume_profile: dict
-    ) -> str:
+# Question difficulty is determined dynamically by experience level.
+# It must not use a fixed distribution across all candidates.
 
-        return f"""
-You are an expert technical interviewer and AI interview coach.
+QUESTION_TYPE_COUNTS = {
+    QuestionType.CONCEPTUAL: 3,
+    QuestionType.PRACTICAL: 5,
+    QuestionType.SCENARIO: 2,
+}
 
-Your task is to generate exactly 10 highly personalised technical
-interview questions based on the candidate's resume, target role,
-and job description.
+
+def parse_json_response(response_text: str) -> dict:
+    """Parse Gemini JSON output safely."""
+
+    text = response_text.strip()
+
+    text = re.sub(r"^```json\s*", "", text)
+    text = re.sub(r"^```\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Gemini returned invalid JSON: {error}"
+        ) from error
+
+    if not isinstance(result, dict):
+        raise ValueError("Gemini response must be a JSON object.")
+
+    return result
+
+
+def normalize_text(value: str) -> str:
+    """Normalize text for duplicate detection."""
+
+    return re.sub(r"\s+", " ", value.strip().lower())
+
+
+def validate_question_distribution(
+    questions: list[Question],
+    blueprint: list[dict] | None = None,
+) -> None:
+    """Validate all assessment distributions and blueprint alignment."""
+
+    if len(questions) != 10:
+        raise ValueError("Exactly 10 questions are required.")
+
+    category_counts = Counter(
+        question.category for question in questions
+    )
+
+    question_type_counts = Counter(
+        question.question_type for question in questions
+    )
+
+    if category_counts != CATEGORY_COUNTS:
+        raise ValueError(
+            f"Incorrect category distribution: {category_counts}"
+        )
+
+    if question_type_counts != QUESTION_TYPE_COUNTS:
+        raise ValueError(
+            f"Incorrect question type distribution: {question_type_counts}"
+        )
+
+    numbers = [
+        question.question_number for question in questions
+    ]
+
+    if sorted(numbers) != list(range(1, 11)):
+        raise ValueError(
+            "Question numbers must be sequential from 1 to 10."
+        )
+
+    normalized_questions = [
+        normalize_text(question.question)
+        for question in questions
+    ]
+
+    if len(set(normalized_questions)) != 10:
+        raise ValueError("Duplicate questions were detected.")
+
+    answer_positions = Counter(
+        str(question.correct_answer).upper()
+        for question in questions
+    )
+
+    required_positions = {"A", "B", "C", "D"}
+
+    if set(answer_positions) != required_positions:
+        raise ValueError(
+            "Correct answers must use all four positions: A, B, C and D."
+        )
+
+    if max(answer_positions.values()) > 4:
+        raise ValueError(
+            "Correct answers are too heavily concentrated in one position."
+        )
+
+    if blueprint:
+        for question, planned in zip(
+            sorted(questions, key=lambda item: item.question_number),
+            blueprint,
+        ):
+            if question.category.value != planned["category"]:
+                raise ValueError(
+                    f"Question {question.question_number} does not "
+                    "match its planned category."
+                )
+
+            if question.difficulty.value != planned["difficulty"]:
+                raise ValueError(
+                    f"Question {question.question_number} does not "
+                    "match its planned difficulty."
+                )
+
+            if question.question_type.value != planned["question_type"]:
+                raise ValueError(
+                    f"Question {question.question_number} does not "
+                    "match its planned question type."
+                )
+
+
+
+
+def load_experience_prompt(experience_level: str) -> str:
+    """Load the master question-generation prompt."""
+
+    supported_levels = {
+        "0-3 Years",
+        "3-5 Years",
+        "5-7 Years",
+        "7-10 Years",
+    }
+
+    if experience_level not in supported_levels:
+        raise ValueError(
+            f"Unsupported experience level: {experience_level}"
+        )
+
+    prompt_path = (
+        Path(__file__).resolve().parents[1]
+        / "prompts"
+        / "question_generation_prompt.txt"
+    )
+
+    if not prompt_path.is_file():
+        raise FileNotFoundError(
+            f"Master question-generation prompt not found: {prompt_path}"
+        )
+
+    return prompt_path.read_text(encoding="utf-8")
+
+
+def get_experience_difficulty(experience_level: str) -> tuple[str, str]:
+    """Return experience-based difficulty and interview guidance."""
+
+    level = " ".join(str(experience_level).strip().lower().split())
+
+    difficulty_map = {
+        "0-3 years": {
+            "fallback": "Basic",
+            "categories": {
+                "Fundamentals": "Basic",
+                "Intermediate": "Basic",
+                "Scenario-Based": "Basic",
+            },
+            "guidance": "Basic Indian IT fresher interview questions covering fundamentals, simple implementation and documented project knowledge.",
+        },
+        "3-5 years": {
+            "fallback": "Intermediate",
+            "categories": {
+                "Fundamentals": "Basic",
+                "Intermediate": "Intermediate",
+                "Scenario-Based": "Intermediate",
+            },
+            "guidance": "Basic-to-intermediate questions covering implementation, APIs, databases, debugging and practical project experience.",
+        },
+        "5-7 years": {
+            "fallback": "Intermediate",
+            "categories": {
+                "Fundamentals": "Intermediate",
+                "Intermediate": "Intermediate",
+                "Scenario-Based": "Intermediate",
+            },
+            "guidance": "Intermediate questions covering engineering practices, troubleshooting, optimization and technical decisions.",
+        },
+        "7-10 years": {
+            "fallback": "Difficult",
+            "categories": {
+                "Fundamentals": "Difficult",
+                "Intermediate": "Difficult",
+                "Scenario-Based": "Difficult",
+            },
+            "guidance": "Difficult senior-level Indian IT interview questions covering architecture, scalability, security, reliability, ownership, production challenges and engineering trade-offs.",
+        },
+    }
+
+    if level not in difficulty_map:
+        raise ValueError(f"Unsupported experience level: {experience_level}")
+
+    selected = difficulty_map[level]
+    category_rules = "\n".join(
+        f"- {category}: {difficulty}"
+        for category, difficulty in selected["categories"].items()
+    )
+
+    guidance = (
+        f"AUTHORITATIVE EXPERIENCE LEVEL: {experience_level}\\n"
+        f"EXACT CATEGORY DIFFICULTY:\\n{category_rules}\\n"
+        f"QUESTION FOCUS: {selected['guidance']}\\n"
+        "Preserve the blueprint difficulty exactly. "
+        "Resume evidence is primary; role and JD are supporting context. "
+        "Never invent candidate experience or project details. "
+        "Each question must test one primary competency."
+    )
+
+    return selected["fallback"], guidance
+
+def is_single_focus_question(question_text: str) -> bool:
+    """
+    Structural validation for one clear interview question.
+
+    Avoid rejecting valid questions merely because they contain
+    multiple interrogative words, such as what/when or how/why.
+    """
+
+    if not isinstance(question_text, str) or not question_text.strip():
+        return False
+
+    text = question_text.strip()
+
+    # Reject multiple explicitly written questions.
+    if text.count("?") != 1:
+        return False
+
+    action_verbs = (
+        r"explain|describe|compare|list|discuss|identify|"
+        r"implement|design|optimize|analyse|analyze|debug|"
+        r"configure|write|create|build|test|validate|"
+        r"secure|monitor|evaluate|prioritize|prioritise"
+    )
+
+    # Reject clearly combined independent requests.
+    multiple_actions = re.search(
+        rf"\b(?:{action_verbs})\b"
+        rf".{{0,100}}\b(?:and then|also|as well as)\b"
+        rf".{{0,100}}\b(?:{action_verbs})\b",
+        text,
+        re.IGNORECASE
+    )
+
+    if multiple_actions:
+        return False
+
+    # Reject two separately introduced interrogative clauses.
+    multiple_interrogatives = re.search(
+        r"\b(?:and|then)\s+"
+        r"(?:what|why|how|when|where|which|who)\b",
+        text,
+        re.IGNORECASE
+    )
+
+    if multiple_interrogatives:
+        return False
+
+    return True
+
+
+
+def apply_experience_difficulty(
+    blueprint: dict,
+    experience_level: str,
+) -> dict:
+    """Apply category-specific difficulty without flattening the blueprint."""
+
+    level = " ".join(str(experience_level).strip().lower().split())
+
+    category_map = {
+        "0-3 years": {
+            "Fundamentals": "Basic",
+            "Intermediate": "Basic",
+            "Scenario-Based": "Basic",
+        },
+        "3-5 years": {
+            "Fundamentals": "Basic",
+            "Intermediate": "Intermediate",
+            "Scenario-Based": "Intermediate",
+        },
+        "5-7 years": {
+            "Fundamentals": "Intermediate",
+            "Intermediate": "Intermediate",
+            "Scenario-Based": "Intermediate",
+        },
+        "7-10 years": {
+            "Fundamentals": "Difficult",
+            "Intermediate": "Difficult",
+            "Scenario-Based": "Difficult",
+        },
+    }
+
+    if level not in category_map:
+        raise ValueError(f"Unsupported experience level: {experience_level}")
+
+    items = blueprint.get("question_blueprint", [])
+
+    if len(items) != 10:
+        raise ValueError(
+            f"Expected exactly 10 blueprint entries; received {len(items)}."
+        )
+
+    selected = category_map[level]
+    counts = {
+        "Fundamentals": 0,
+        "Intermediate": 0,
+        "Scenario-Based": 0,
+    }
+
+    for index, item in enumerate(items, start=1):
+        category = item.get("category") or item.get("planned_category")
+
+        if category not in selected:
+            raise ValueError(
+                f"Blueprint entry {index} has invalid/missing category: {category!r}"
+            )
+
+        item["difficulty"] = selected[category]
+        counts[category] += 1
+
+    expected = {
+        "Fundamentals": 3,
+        "Intermediate": 5,
+        "Scenario-Based": 2,
+    }
+
+    if counts != expected:
+        raise ValueError(
+            f"Incorrect blueprint category distribution: {counts}; expected {expected}"
+        )
+
+    _, guidance = get_experience_difficulty(experience_level)
+    blueprint["experience_guidance"] = guidance
+
+    print(
+        f"SUCCESS: {experience_level} difficulty applied: "
+        f"{ {category: selected[category] for category in selected} }"
+    )
+
+    return blueprint
+
+def build_generation_prompt(
+    request: QuestionGenerationRequest,
+    resume_data: dict,
+    role_analysis: dict,
+    blueprint: dict,
+    previous_feedback: str = "",
+) -> str:
+    """
+    Generate exactly 10 simple, industry-aligned,
+    resume-first interview MCQs.
+    """
+
+    difficulty, experience_guidance = get_experience_difficulty(
+        request.experience_level
+    )
+
+    blueprint_questions = blueprint["question_blueprint"]
+
+    project_based_count = sum(
+        1 for item in blueprint_questions
+        if item.get("is_project_based") is True
+        and item.get("project_evidence")
+    )
+
+    return f"""
+STRICT SCENARIO-BASED QUESTION RULES — HIGHEST PRIORITY:
+
+1. Generate exactly 2 Scenario-Based questions.
+2. Select difficulty according to the candidate's experience level.
+3. For 0-3 Years, both Scenario-Based questions must be Basic.
+4. For 3-5 Years, both Scenario-Based questions must be Intermediate.
+5. Scenario-Based difficulty must follow the selected experience-level mapping exactly.
+7. Create realistic, resume-relevant situations appropriate to the candidate's experience.
+8. Ask exactly ONE clear question in each scenario.
+9. Test one primary technical competency per question.
+10. Use practical problem-solving appropriate to the selected experience level.
+11. Do not invent projects, responsibilities, technologies, or ownership.
+12. Avoid unrelated advanced theory and competitive-programming questions.
+
+EXPERIENCE-LEVEL GUIDANCE:
+
+- 0-3 Years: Use very basic, everyday situations.
+- 3-5 Years: Use simple practical workplace situations.
+- 5-7 Years: Use simple situations related to actual candidate experience.
+- 7-10 Years: Include architecture, ownership, scalability, trade-offs and complex engineering decisions when supported by the resume.
+
+GOOD EXAMPLES:
+- A user cannot log in to your app. What should you do?
+- Your team misses a deadline. What should you do first?
+- Users find a feature confusing. What would you do?
+- A customer reports a problem. How would you respond?
+
+BAD EXAMPLES:
+- Your engineering team reports a delay that may affect the product
+  launch. How would you coordinate teams and manage expectations?
+- Multiple users report onboarding issues before a release. How would
+  you investigate, prioritize fixes, and communicate with stakeholders?
+
+FINAL SCENARIO VALIDATION — MANDATORY:
+
+Before returning the final JSON:
+- Check both Scenario-Based questions.
+- Each must ask one clear, single-focus question appropriate to the selected experience level.
+- Each must match the selected experience level and its assigned difficulty.
+- Rewrite any multi-part scenario.
+- Both questions must use the difficulty assigned by the experience-level mapping.
+- Preserve the required 3 Fundamentals + 5 Intermediate + 2
+  Scenario-Based distribution.
+- Preserve the existing JSON response structure.
+
+These rules must follow the selected experience-level difficulty and complexity. Do not force beginner-level scenarios on experienced candidates.
+
+
+ROLE:
+
+You are an experienced Indian IT technical interviewer and
+professional interview-question designer.
+
+Your responsibility is to identify whether a candidate has
+practical job-ready technical knowledge.
+
+You are NOT a competitive programming examiner.
+You are NOT conducting an advanced university examination.
+
+Your questions must reflect realistic Indian IT company
+interviews for the candidate's experience level.
+
+====================================================
+CANDIDATE INFORMATION
+====================================================
+
+TARGET ROLE:
+{request.target_role}
+
+EXPERIENCE:
+{request.experience_level}
+
+JOB DESCRIPTION:
+{request.job_description}
 
 CANDIDATE RESUME:
 {request.resume_text}
 
-EXTRACTED RESUME PROFILE:
-{json.dumps(resume_profile, indent=2)}
+STRUCTURED RESUME ANALYSIS:
+{json.dumps(resume_data, ensure_ascii=False, indent=2)}
+
+ROLE AND SKILL ANALYSIS:
+{json.dumps(role_analysis, ensure_ascii=False, indent=2)}
+
+EXPERIENCE GUIDANCE:
+{experience_guidance}
+
+====================================================
+MANDATORY QUESTION BLUEPRINT
+====================================================
+
+{json.dumps(blueprint_questions, ensure_ascii=False, indent=2)}
+
+Generate questions according to all 10 blueprint entries.
+
+Preserve:
+- question_number
+- category
+- difficulty
+- question_type
+- related_skill
+- question_focus
+- project_evidence
+- experience_evidence
+
+Do not reorder the blueprint.
+
+====================================================
+PROJECT-BASED QUESTION REQUIREMENTS — MANDATORY
+====================================================
+
+Number of project-based questions planned:
+{project_based_count}
+
+IMPORTANT RULES:
+
+1. Every blueprint entry marked is_project_based = true MUST generate
+   a question directly based on its supplied project_evidence.
+
+2. Do not replace a project-based question with a generic question
+   about the target role or job description.
+
+3. Use the candidate's actual project name, purpose, technologies,
+   features, implementation details, and candidate contributions
+   wherever those details are available.
+
+4. Each project-based question must test only ONE specific detail
+   or competency from the supplied project evidence.
+
+5. Do not ask the candidate to explain the entire project.
+
+6. Do not assume that the candidate personally implemented every
+   project feature or technology.
+
+7. Ask about candidate contributions only when the resume explicitly
+   supports those contributions.
+
+8. Do not invent APIs, databases, technologies, features, challenges,
+   architecture, responsibilities, or implementation details.
+
+9. If a particular project detail is unavailable, select another
+   supported detail from the same project.
+
+    range assigned in its blueprint for the selected experience level.
+
+11. Experience level must adjust technical depth appropriately, while
+    never introducing unsupported project details or responsibilities.
+
+12. Preserve the original question number, category, question type,
+    related skill, and required question distribution.
+
+13. When project evidence exists, generate all planned project-based
+    questions from that evidence. Do not reduce their number.
+
+14. When project evidence does not exist, do not invent projects.
+    Use supported resume skills and work experience instead.
+
+15. Follow the project question allocation specified in the blueprint:
+    - One question about the project's purpose.
+    - One question about an actual technology, framework, library,
+      database, or development tool used in the project.
+    - One question about another documented technology or tool.
+    - One question about practical implementation of a documented feature.
+
+16. At least TWO project-based questions MUST specifically test
+    technologies or tools when the resume provides at least two
+    distinct documented technologies or tools.
+
+17. Prefer two different documented technologies or tools.
+    Ask what a technology is used for or how it supports the project.
+
+18. Never invent a second technology or tool just to satisfy the
+    technology-question requirement. If only one is documented,
+    use that technology and another supported project detail.
+
+19. Keep every project question focused on one concept.
+    Do not combine multiple technologies into one question.
+
+20. Preserve the existing difficulty, category, question type,
+    question count, and all other generation requirements.
+
+The project analysis and candidate resume are the primary evidence.
+The target role and JD are supporting context only.
+
+====================================================
+EXACT QUESTION DISTRIBUTION
+====================================================
+
+Exactly 10 questions.
+
+1. Fundamentals: 3 questions.
+2. Intermediate: 5 questions.
+3. Scenario-Based: 2 questions.
+
+Question types:
+
+1. Conceptual: 3 questions.
+2. Practical: 5 questions.
+3. Scenario: 2 questions.
+
+Use only these categories:
+
+Fundamentals
+Intermediate
+Scenario-Based
+
+Use only these question types:
+
+Conceptual
+Practical
+Scenario
+
+Allowed difficulty values:
+
+Basic
+Intermediate
+Difficult
+
+The blueprint determines the assigned category and question type.
+
+The experience-level guidance determines actual complexity.
+
+====================================================
+STRICT EXPERIENCE DIFFICULTY
+====================================================
+
+SELECTED EXPERIENCE: {request.experience_level}
+
+{experience_guidance}
+
+IMPORTANT:
+
+The difficulty must never exceed the candidate's selected
+experience-level expectations.
+
+0-3 YEARS:
+- Very basic technical questions.
+- Simple definitions.
+- Basic technology understanding.
+- Simple project knowledge.
+- Basic practical examples.
+
+3-5 YEARS:
+- Basic technical questions.
+- Common implementation knowledge.
+- Simple API, database and programming concepts.
+- Basic project-related questions.
+
+5-7 YEARS:
+- Slightly intermediate questions.
+- Practical implementation knowledge.
+- Common debugging situations.
+- Questions about actual project decisions.
+- Straightforward technical problem-solving.
+
+7-10 YEARS:
+- Use Difficult difficulty across all three categories.
+- Senior-level architecture, scalability, reliability and system design.
+- Technical leadership, ownership and strategic decision-making when supported by the resume.
+- Complex real-world scenarios and engineering trade-offs.
+
+Use senior-level technical depth for candidates above 7 years, while avoiding unsupported resume claims and competitive-programming questions.
+
+Fundamentals, Intermediate and Scenario-Based are category labels. Difficulty is assigned independently by experience level.
+
+====================================================
+ABSOLUTE SINGLE-QUESTION RULE
+====================================================
+
+THIS IS ONE OF THE MOST IMPORTANT REQUIREMENTS.
+
+Every generated question must ask exactly ONE thing.
+
+Every question must test one primary technical concept,
+one competency or one practical decision.
+
+Never combine two, three or four questions into one sentence.
+
+BAD:
+"Explain JWT authentication and authorization and describe
+how you implemented both in your project."
+
+GOOD:
+"What is the purpose of JWT authentication?"
+
+BAD:
+"Explain Python decorators, generators and iterators."
+
+GOOD:
+"What is a Python decorator?"
+
+BAD:
+"How did you create your API, connect the database
+and handle authentication?"
+
+GOOD:
+"How did you connect your FastAPI application to the database?"
+
+BAD:
+"What is React and how does its virtual DOM work?"
+
+GOOD:
+"What is the virtual DOM in React?"
+
+Additional rules:
+
+- Exactly one question mark per question.
+- Never use multiple interrogative clauses.
+- Do not ask candidates to explain multiple technologies.
+- Do not use "and" to combine independent technical tasks.
+- Do not ask candidates to compare several technologies
+  unless one simple comparison is explicitly the blueprint focus.
+- Never request multiple implementations in one question.
+- Never ask candidates to explain an entire project in one question.
+
+A question may contain background information, but it must
+finish with only ONE clear question.
+
+====================================================
+====================================================
+
+Use these exact limits for EVERY question type.
+
+ALL QUESTIONS:
+Minimum 10 words.
+
+CONCEPTUAL:
+
+PRACTICAL:
+
+SCENARIO:
+Use one realistic situation appropriate to the selected experience level and ask only one clear question.
+Match the scenario complexity to the selected experience level while keeping one clear primary competency.
+
+
+Use simple English and avoid unnecessary technical filler.
+
+Count using:
+
+\\b[\\w'-]+\\b
+
+IMPORTANT:
+
+
+Use clear, natural English. Match technical depth and sentence structure to the selected experience level.
+
+
+Conceptual and Practical questions must remain clear and readable.
+
+Scenario-Based questions must contain one focused question,
+Never generate a long scenario, case study, or multi-part question.
+
+====================================================
+SCENARIO-BASED QUESTIONS
+====================================================
+
+Both scenario questions must remain suitable for the
+candidate's selected experience level.
+
+A scenario is a simple workplace situation.
+
+It must not become a complex system-design examination.
+
+For example:
+
+GOOD:
+
+"Suppose your FastAPI application returns an error when
+a user tries to log in. What would you check first to
+identify the problem?"
+
+BAD:
+
+"Your application has authentication failures, database
+connection issues and API response delays. Explain how
+you would redesign the authentication system, optimize
+database performance and improve the architecture."
+
+Each scenario must:
+- Describe one realistic situation.
+- Use one primary technology or competency.
+- Ask one clear question.
+- Have one straightforward expected answer.
+- Match the candidate's experience level.
+
+Do not make scenario questions harder than the other
+questions simply because they are scenarios.
+
+====================================================
+RESUME, ROLE AND JD PERSONALIZATION
+====================================================
+
+Use all three information sources intelligently.
+
+SOURCE PRIORITY:
+
+1. Resume: Primary evidence.
+2. Target Role: Role and technology relevance.
+3. JD: Supporting technical requirements.
+
+RESUME RULES:
+
+- Identify actual programming languages.
+- Identify actual frameworks.
+- Identify actual projects.
+- Identify internships and work experience.
+- Identify technologies the candidate has genuinely used.
+- Ask about actual project implementation only when
+  supported by resume evidence.
+- Never invent project contributions.
+
+TARGET ROLE RULES:
+
+Ask simple technical questions about technologies
+and competencies expected for the selected role.
+
+JD RULES:
+
+Use technologies, tools and responsibilities from the JD.
+
+A technology appearing only in the JD may be tested as
+general technical knowledge.
+
+However, never claim that the candidate implemented
+or used that technology professionally.
+
+PROJECT RULES:
+
+- Ask what the candidate actually built.
+- Ask about one implementation decision at a time.
+- Ask about one technology at a time.
+- Ask about one simple challenge at a time.
+- Academic projects and internships are valid evidence.
+- Never assume ownership of an entire project.
+
+If the resume does not provide sufficient project evidence,
+use a simple role-relevant technical question instead.
+
+Do not generate unrelated AI/ML questions unless supported
+by the resume or relevant to the target role and JD.
+
+====================================================
+INDIAN IT INDUSTRY ALIGNMENT
+====================================================
+
+Questions should resemble realistic interviews at Indian
+IT services companies, startups and product companies.
+
+Prioritize:
+
+- Programming fundamentals.
+- Common framework usage.
+- Database basics.
+- REST API knowledge.
+- Basic frontend/backend concepts.
+- Project understanding.
+- Common development tasks.
+- Basic troubleshooting.
+- Actual responsibilities.
+- Practical technology usage.
+
+Do not generate:
+
+- LeetCode-style questions.
+- Competitive programming.
+- Complex dynamic programming.
+- Advanced graph algorithms.
+- Difficult mathematical puzzles.
+- Complex system design.
+- Advanced distributed-systems theory.
+- Deep algorithm optimization.
+- Unnecessarily difficult architecture questions.
+- Questions unrelated to the selected role.
+
+Do not use difficulty as a measure of candidate worth.
+
+Our objective is to identify job-ready potential.
+
+====================================================
+MULTIPLE-CHOICE RULES
+====================================================
+
+Every question must have exactly four options:
+
+A
+B
+C
+D
+
+Exactly ONE option must be technically correct.
+
+The other three options must be plausible but incorrect.
+
+Options must:
+
+- Be short and clear.
+- Use simple English.
+- Be technically meaningful.
+- Avoid silly distractors.
+- Avoid ambiguous alternatives.
+- Avoid multiple correct answers.
+
+correct_answer must contain only:
+
+A, B, C or D.
+
+Do not include explanations or additional answer fields.
+
+Vary correct answer positions.
+
+Use all four positions at least once.
+
+Never place more than four correct answers in one position.
+
+====================================================
+OUTPUT JSON
+====================================================
+
+Return ONLY valid JSON.
+
+Use exactly this structure:
+
+{{
+  "questions": [
+    {{
+      "question_number": 1,
+      "question": "Question text",
+      "question_type": "Conceptual",
+      "category": "Fundamentals",
+      "related_skill": "Python",
+      "difficulty": "Use the exact difficulty assigned in the blueprint",
+      "resume_alignment": "Accurate resume relevance",
+      "jd_alignment": "Accurate JD relevance",
+      "options": {{
+        "A": "First option",
+        "B": "Second option",
+        "C": "Third option",
+        "D": "Fourth option"
+      }},
+      "correct_answer": "A"
+    }}
+  ]
+}}
+
+Return exactly 10 questions.
+
+Do not add explanations, introductory text, Markdown
+or additional fields.
+
+Keep existing JSON field names unchanged.
+
+====================================================
+FINAL SELF-VALIDATION
+====================================================
+
+Before returning the JSON, verify:
+
+1. Exactly 10 questions.
+2. Exactly 3 Fundamentals.
+3. Exactly 5 Intermediate.
+4. Exactly 2 Scenario-Based.
+5. Exactly 3 Conceptual.
+6. Exactly 5 Practical.
+7. Exactly 2 Scenario.
+8. Correct experience-based difficulty.
+10. Exactly one question per question.
+11. Exactly one primary technical competency per question.
+12. Exactly four options per question.
+13. Exactly one correct answer per question.
+14. No duplicate questions.
+15. No invented project experience.
+16. Resume relevance.
+17. Target-role relevance.
+18. JD relevance.
+19. Simple and understandable English.
+20. No competitive-programming questions.
+21. No unnecessarily advanced questions.
+22. Scenario questions must match the selected experience level and assigned difficulty.
+
+If any question violates these rules, rewrite it before
+returning the JSON.
+
+PREVIOUS VALIDATION FEEDBACK:
+
+{previous_feedback}
+
+============================================================
+AUTHORITATIVE FINAL EXPERIENCE-LEVEL RULES:
+
+Follow the selected experience prompt and the mandatory blueprint.
+Preserve each blueprint entry's category-specific difficulty.
+For 7-10 Years, preserve the blueprint's Difficult difficulty while testing senior-level architecture, ownership, strategic decisions, trade-offs, and complex problem-solving.
+Do not flatten all questions to Basic.
+Resume evidence remains the primary source of truth.
+
+
+============================================================
+
+"""
+
+
+
+
+def balance_correct_answer_positions(data: dict) -> dict:
+    """
+    Rearrange option labels so correct answers are distributed
+    across A, B, C and D without changing their actual content.
+    """
+
+    import random
+
+    questions = data.get("questions")
+
+    if not isinstance(questions, list) or len(questions) != 10:
+        raise ValueError(
+            "Cannot balance answers: exactly 10 questions are required."
+        )
+
+    letters = ["A", "B", "C", "D"]
+
+    # Balanced distribution: A=3, B=3, C=2, D=2.
+    target_positions = (
+        ["A", "A", "A", "B", "B", "B", "C", "C", "D", "D"]
+    )
+
+    random.shuffle(target_positions)
+
+    for index, item in enumerate(questions):
+
+        options = item.get("options")
+        correct_answer = str(
+            item.get("correct_answer", "")
+        ).strip().upper()
+
+        if not isinstance(options, dict):
+            raise ValueError(
+                f"Question {index + 1} has invalid options."
+            )
+
+        if set(options.keys()) != set(letters):
+            raise ValueError(
+                f"Question {index + 1} must have options A, B, C and D."
+            )
+
+        if correct_answer not in letters:
+            raise ValueError(
+                f"Question {index + 1} has an invalid correct answer."
+            )
+
+        option_values = list(options.values())
+
+        if len(set(option_values)) != 4:
+            raise ValueError(
+                f"Question {index + 1} contains duplicate options."
+            )
+
+        correct_text = options[correct_answer]
+
+        distractors = [
+            options[letter]
+            for letter in letters
+            if letter != correct_answer
+        ]
+
+        target = target_positions[index]
+
+        reordered = {}
+        distractor_index = 0
+
+        for letter in letters:
+
+            if letter == target:
+                reordered[letter] = correct_text
+            else:
+                reordered[letter] = distractors[distractor_index]
+                distractor_index += 1
+
+        item["options"] = reordered
+        item["correct_answer"] = target
+
+    print(
+        "SUCCESS: Correct answers balanced across A, B, C and D."
+    )
+
+    return data
+
+
+def validate_generated_questions(
+    data: dict,
+    blueprint: dict,
+    experience_level: str,
+) -> list[Question]:
+    """Validate Gemini output using Pydantic and blueprint rules."""
+
+    if "questions" not in data:
+        raise ValueError(
+            "Gemini response is missing the questions field."
+        )
+
+    if not isinstance(data["questions"], list):
+        raise ValueError("The questions field must be a list.")
+
+    for index, item in enumerate(data["questions"], start=1):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Question {index} must be a JSON object."
+            )
+
+        question_text = item.get("question", "")
+        question_type = item.get("question_type", "")
+
+        if not isinstance(question_text, str):
+            raise ValueError(
+                f"Question {index} must contain text."
+            )
+
+        if not is_single_focus_question(question_text):
+            raise ValueError(
+                f"Question {index} failed single-focus validation. "
+                f"Actual question: {question_text!r}. "
+                f"Question mark count: {question_text.count('?')}. "
+                "Check for multiple questions or combined independent tasks."
+            )
+
+        if question_type not in ("Conceptual", "Practical", "Scenario"):
+            raise ValueError(
+                f"Question {index} has unsupported type: {question_type!r}"
+            )
+
+
+    questions = [
+        Question.model_validate(item)
+        for item in data["questions"]
+    ]
+
+    validate_question_distribution(
+        questions,
+        blueprint["question_blueprint"],
+    )
+
+    return questions
+
+
+def build_quality_evaluation_prompt(
+    request: QuestionGenerationRequest,
+    resume_data: dict,
+    role_analysis: dict,
+    blueprint: dict,
+    questions: list[Question],
+) -> str:
+    """Build the independent assessment quality-review prompt."""
+
+    return f"""
+You are an independent senior technical assessment quality auditor.
+
+Review all 10 generated questions.
 
 TARGET ROLE:
 {request.target_role}
@@ -39,318 +1165,408 @@ TARGET ROLE:
 JOB DESCRIPTION:
 {request.job_description}
 
+ORIGINAL RESUME:
+{request.resume_text}
 
-IMPORTANT RESUME ACCURACY RULES:
+STRUCTURED RESUME:
+{json.dumps(resume_data, indent=2)}
 
-1. Use the extracted resume profile as a reference.
-2. The original resume is the primary source of truth.
-3. Never claim the candidate has a skill that is not supported
-   by the resume.
-4. Never invent projects, technologies, responsibilities,
-   achievements or experience.
-5. Distinguish between skills mentioned in the JD and skills
-   demonstrated in the resume.
-6. If a JD skill is absent from the resume, frame a question
-   around the candidate's understanding or ability to learn it.
-7. Project-based questions must refer only to actual resume projects.
-8. Work experience questions must refer only to actual experience.
+ROLE ANALYSIS:
+{json.dumps(role_analysis, indent=2)}
 
+SELECTED EXPERIENCE LEVEL:
+{request.experience_level}
 
-STRICT PROJECT-LEVEL ACCURACY RULES:
+EXPERIENCE-LEVEL GUIDANCE:
+{blueprint.get("experience_guidance", "")}
 
-1. A technology listed in the general Technical Skills section
-   must not automatically be treated as a technology used
-   in a specific project.
+REQUIRED BLUEPRINT:
+{json.dumps(blueprint["question_blueprint"], indent=2)}
 
-2. Mention a technology as part of a project only when the
-   resume explicitly connects that technology to that project.
+GENERATED QUESTIONS:
+{json.dumps(
+    [question.model_dump(mode="json") for question in questions],
+    indent=2
+)}
 
-3. Never transfer tools, technologies, responsibilities or
-   achievements from one project to another.
+CHECK EVERY QUESTION FOR:
 
-4. Never invent project architecture, implementation details,
-   performance results or technical responsibilities.
+1. Technical correctness.
+2. Target-role relevance.
+3. JD relevance.
+4. Accurate resume references.
+5. Correct category.
+6. Correct difficulty.
+7. Correct question type.
+8. Question clarity and sufficient context.
+9. Clear and readable wording using simple English.
+10. One specific competency per question.
+11. Unique questions without unnecessary repetition.
+12. Four plausible answer options written in simple, clear English.
+13. Exactly one technically correct answer.
+14. Correct answer positions must use A, B, C and D at least once.
+15. No answer position may contain more than four correct answers.
+16. No invented candidate projects or experience.
+17. Exact alignment with its blueprint entry.
+18. Avoid unnecessarily advanced vocabulary and complicated sentences.
+19. Preserve technical depth and the assigned difficulty level.
+20. Do not test English vocabulary instead of technical knowledge.
+21. Ensure candidates with basic English skills can understand
+    what each question is asking.
+22. Match actual technical complexity to the selected experience level and assigned difficulty.
+23. Confirm that question complexity is appropriate for the selected experience level.
+24. Every question must ask exactly ONE thing.
+25. Reject questions containing multiple independent technical tasks.
+26. Reject questions combining two or more interrogative clauses.
+27. Scenario-based questions must match the selected experience level.
+28. Scenario-based difficulty must follow the approved experience-level mapping.
+30. Scenario questions must remain practical, resume-aligned, and single-focus.
+29. Check that each question tests only one primary competency.
+30. Reject LeetCode-style and competitive-programming questions.
+31. Reject advanced questions unrelated to actual candidate experience.
+32. JD-only technologies must be tested as general knowledge, never as assumed candidate experience.
+33. Do not combine multiple project activities in one question.
+34. Question difficulty must follow the approved experience-level mapping.
+35. For 7-10 Years, preserve the blueprint's Difficult difficulty while testing senior-level architecture, ownership, strategic decisions, trade-offs, and complex problem-solving.
+35. Prefer straightforward Indian IT interview questions.
+36. Evaluate practical job readiness, not competitive examination ability.
 
-5. Do not exaggerate the candidate's internship responsibilities
-   or experience.
+PROJECT AND TECHNOLOGY QUESTION VALIDATION:
 
-6. Resume alignment must describe only what the candidate's
-   resume actually supports.
+37. Identify all blueprint entries marked is_project_based = true.
+    Evaluate the corresponding generated questions individually.
 
-7. If a technology appears in the JD but its practical use is
-   not demonstrated in the resume, ask about the candidate's
-   theoretical understanding instead.
+38. When project evidence contains at least two distinct documented
+    technologies, frameworks, libraries, databases, or development tools,
+    at least TWO project-based questions MUST specifically ask about
+    those technologies or tools.
 
-8. Do not assume that knowing a technology means having
-   professional experience with it.
+39. Prefer questions about two different documented technologies
+    or tools rather than repeating the same technology.
 
-9. When discussing a project, use its actual name and
-   documented implementation details.
+40. Technology questions must test the actual purpose, usage, or role
+    of the documented technology within the candidate's project.
 
-10. If the resume does not provide enough information to
-    support a project-specific question, ask about the
-    documented aspects of that project instead.
+41. Do not count a question as technology-focused merely because
+    a technology name appears in the question. It must genuinely
+    test the candidate's understanding of that technology.
 
+42. Do not approve questions that invent technologies, tools,
+    project features, or candidate implementation responsibilities.
 
-CATEGORY DISTRIBUTION:
+43. If fewer than two distinct technologies or tools are documented,
+    do not reject the questions merely because two technology questions
+    cannot be supported by the available resume evidence.
 
-1. Core Technical Skills: 3
-2. Advanced Technical Knowledge: 2
-3. Real-World Project-Based: 2
-4. Scenario-Based / Problem-Solving: 2
-5. JD & Role Alignment: 1
+44. Preserve the existing project question allocation:
+    project purpose, technology/tool, another technology/tool,
+    and practical feature implementation, wherever evidence permits.
 
-
-DIFFICULTY DISTRIBUTION:
-
-1. Basic: 3
-2. Intermediate: 3
-3. Difficult: 4
-
-
-QUESTION QUALITY RULES:
-
-1. Basic questions assess foundational understanding.
-2. Intermediate questions assess practical implementation.
-3. Difficult questions assess advanced knowledge and
-   problem-solving.
-4. Questions must be relevant to the target role.
-5. Avoid generic and repetitive questions.
-6. Every question must have meaningful resume and JD alignment.
-7. Questions should sound like real technical interview questions.
-8. Questions should encourage the candidate to explain
-   technical concepts and practical decisions.
-9. Avoid asking the same concept in multiple questions.
-10. Do not create questions just to fill the required count.
-    Every question must have a meaningful purpose.
-
-
-RESUME ALIGNMENT RULES:
-
-1. Explain exactly which resume skill, project or experience
-   supports the question.
-2. Do not mention unsupported project implementations.
-3. Do not claim the candidate implemented something unless
-   the resume explicitly supports that claim.
-4. If a question tests theoretical knowledge, clearly distinguish
-   it from the candidate's practical experience.
-
-
-JD ALIGNMENT RULES:
-
-1. Explain how the question relates to the target role or JD.
-2. Prioritise must-have skills from the JD.
-3. Consider good-to-have and additional skills where relevant.
-4. Do not confuse JD requirements with candidate experience.
+45. Do not change the existing question categories, difficulty,
+    question types, total question count, or answer requirements.
 
 
-OUTPUT REQUIREMENTS:
+Every question must test one primary competency.
+Use clear English.
+Scenario questions must use one realistic workplace situation and ask one clear question.
+Do not turn scenarios into lengthy or complex system-design examinations.
 
-Return ONLY valid JSON.
+MANDATORY CATEGORY DISTRIBUTION:
 
-Use exactly this structure:
+- Fundamentals: exactly 3 questions.
+- Intermediate: exactly 5 questions.
+- Scenario-Based: exactly 2 questions.
+- Total: exactly 10 questions.
+
+The category distribution must match the required blueprint.
+Difficulty is a separate dimension and must adapt to experience level.
+Do not use the old Basic/Intermediate/Intermediate distribution as a
+replacement for the three mandatory question categories.
+
+Reject questions that violate important requirements.
+
+A JD-only skill can be tested as general knowledge.
+A project question must not invent candidate experience.
+A hypothetical scenario must not be presented as an actual candidate
+experience.
+
+Return ONLY valid JSON:
 
 {{
-    "target_role": "{request.target_role}",
-    "total_questions": 10,
-    "questions": [
-        {{
-            "question_number": 1,
-            "question": "Question text",
-            "category": "Core Technical Skills",
-            "related_skill": "Python",
-            "difficulty": "Basic",
-            "resume_alignment": "Resume relevance",
-            "jd_alignment": "Job description relevance"
-        }}
+    "approved": true,
+    "issues": []
+}}
+
+If there are problems:
+
+{{
+    "approved": false,
+    "issues": [
     ]
 }}
 
-
-FINAL VALIDATION REQUIREMENTS:
-
-Before returning the response, verify:
-
-- Exactly 10 questions.
-- Exactly 3 Basic questions.
-- Exactly 3 Intermediate questions.
-- Exactly 4 Difficult questions.
-- Exactly 3 Core Technical Skills questions.
-- Exactly 2 Advanced Technical Knowledge questions.
-- Exactly 2 Real-World Project-Based questions.
-- Exactly 2 Scenario-Based / Problem-Solving questions.
-- Exactly 1 JD & Role Alignment question.
-- Sequential question numbers from 1 to 10.
-- No duplicate questions.
-- No unsupported resume claims.
-- No incorrect project-specific technology associations.
-- No invented experience or responsibilities.
-- Every question is relevant to the target role.
-
-Do not include Markdown code fences.
-Do not include explanations outside the JSON.
+Be strict, objective and specific.
 """
 
 
-    def validate_response(
-        self,
-        ai_response: str
-    ) -> QuestionGenerationResponse:
+def evaluate_question_quality(
+    request: QuestionGenerationRequest,
+    resume_data: dict,
+    role_analysis: dict,
+    blueprint: dict,
+    questions: list[Question],
+) -> dict:
+    """Use Gemini as an independent question-quality evaluator."""
 
-        response_data = json.loads(ai_response)
+    prompt = build_quality_evaluation_prompt(
+        request,
+        resume_data,
+        role_analysis,
+        blueprint,
+        questions,
+    )
 
-        if not isinstance(response_data, dict):
-            raise ValueError(
-                "AI response must be a JSON object."
-            )
+    prompt += "\n\n" + load_experience_prompt(
+        request.experience_level
+    )
+    response = gemini_service.generate_content(prompt)
+    evaluation = parse_json_response(response)
 
-        result = QuestionGenerationResponse.model_validate(
-            response_data
+    if not isinstance(evaluation.get("approved"), bool):
+        raise ValueError(
+            "Quality evaluation returned an invalid approval status."
         )
 
-        if result.total_questions != 10:
-            raise ValueError(
-                "Exactly 10 questions are required."
-            )
-
-        expected_categories = {
-            "Core Technical Skills": 3,
-            "Advanced Technical Knowledge": 2,
-            "Real-World Project-Based": 2,
-            "Scenario-Based / Problem-Solving": 2,
-            "JD & Role Alignment": 1
-        }
-
-        expected_difficulties = {
-            "Basic": 3,
-            "Intermediate": 3,
-            "Difficult": 4
-        }
-
-        actual_categories = {}
-        actual_difficulties = {}
-
-        for question in result.questions:
-
-            category = question.category.value
-            difficulty = question.difficulty.value
-
-            actual_categories[category] = (
-                actual_categories.get(category, 0) + 1
-            )
-
-            actual_difficulties[difficulty] = (
-                actual_difficulties.get(difficulty, 0) + 1
-            )
-
-        if actual_categories != expected_categories:
-            raise ValueError(
-                f"Incorrect category distribution. "
-                f"Expected: {expected_categories}. "
-                f"Received: {actual_categories}."
-            )
-
-        if actual_difficulties != expected_difficulties:
-            raise ValueError(
-                f"Incorrect difficulty distribution. "
-                f"Expected: {expected_difficulties}. "
-                f"Received: {actual_difficulties}."
-            )
-
-        return result
-
-
-    def generate_questions(
-        self,
-        request: QuestionGenerationRequest
-    ) -> QuestionGenerationResponse:
-
-        print("Step 1: Analysing candidate resume...")
-
-        resume_profile = resume_analysis_service.analyze_resume(
-            request.resume_text
+    if not isinstance(evaluation.get("issues"), list):
+        raise ValueError(
+            "Quality evaluation returned an invalid issues list."
         )
 
-        print("Step 2: Resume analysis completed.")
+    return evaluation
 
-        print("\n========== EXTRACTED RESUME PROFILE ==========")
-        print(json.dumps(resume_profile, indent=2))
-        print("================================================\n")
 
-        prompt = self.build_prompt(
-            request,
-            resume_profile
+def generate_questions(
+    request: QuestionGenerationRequest,
+) -> QuestionGenerationResponse:
+    """Generate personalized, validated interview questions."""
+
+    if not request.resume_text.strip():
+        raise ValueError("Resume text cannot be empty.")
+
+    if not request.target_role.strip():
+        raise ValueError("Target role cannot be empty.")
+
+    if not request.job_description.strip():
+        raise ValueError("Job description cannot be empty.")
+
+    print("STEP 1: Analyzing candidate resume...")
+
+    resume_data = resume_analysis_service.analyze_resume(
+        request.resume_text
+    )
+
+    print("STEP 1.5: Analysing candidate projects...")
+
+    project_analysis = project_analysis_service.analyze_projects(
+        resume_text=request.resume_text,
+        resume_data=resume_data,
+    )
+
+    # Make detailed project evidence available to all later pipeline stages.
+    resume_data["projects"] = project_analysis.get("projects", [])
+    resume_data["project_analysis"] = project_analysis
+
+    print(
+        "Project analysis completed:",
+        project_analysis.get("total_projects", 0),
+        "project(s) identified."
+    )
+
+    print("STEP 2: Analyzing target role and JD...")
+
+    role_analysis = role_analysis_service.analyze(
+        resume_text=request.resume_text,
+        job_description=request.job_description,
+        target_role=request.target_role,
+        resume_data=resume_data,
+        mandatory_skills=request.mandatory_skills,
+        preferred_skills=request.preferred_skills,
+    )
+
+    print("STEP 3: Creating personalized question blueprint...")
+
+    blueprint = topic_selection_service.create_blueprint(
+        role_analysis=role_analysis,
+        resume_data=resume_data,
+        experience_level=request.experience_level,
+    )
+
+    print("STEP 3.5: Enforcing experience-based difficulty...")
+
+    blueprint = apply_experience_difficulty(
+        blueprint=blueprint,
+        experience_level=request.experience_level,
+    )
+
+    if len(blueprint["question_blueprint"]) != 10:
+        raise ValueError(
+            "Topic selection must produce exactly 10 questions."
         )
 
-        last_error = None
-        previous_response = ""
+    previous_feedback = ""
 
-        for attempt in range(1, self.MAX_RETRIES + 1):
+    for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
 
-            print(
-                f"Gemini generation attempt "
-                f"{attempt}/{self.MAX_RETRIES}"
+        print(
+            f"STEP 4: Gemini generation attempt "
+            f"{attempt}/{MAX_GENERATION_ATTEMPTS}..."
+        )
+
+        try:
+            generation_prompt = build_generation_prompt(
+                request=request,
+                resume_data=resume_data,
+                role_analysis=role_analysis,
+                blueprint=blueprint,
+                previous_feedback=previous_feedback,
             )
 
-            if attempt == 1:
-                current_prompt = prompt
-
-            else:
-                current_prompt = f"""
-{prompt}
-
-IMPORTANT: Your previous response failed validation.
-
-VALIDATION ERROR:
-{last_error}
-
-PREVIOUS RESPONSE:
-{previous_response}
-
-Correct all errors and generate a completely valid JSON response.
-
-Follow every resume accuracy and project-level accuracy rule.
-
-Return ONLY valid JSON.
-"""
+            experience_prompt = load_experience_prompt(
+                request.experience_level
+            )
+            generation_prompt += "\n\n" + experience_prompt
 
             ai_response = gemini_service.generate_content(
-                current_prompt
+                generation_prompt
             )
 
-            previous_response = ai_response
+            generated_data = parse_json_response(ai_response)
 
-            try:
 
-                result = self.validate_response(
-                    ai_response
+            generated_data = enforce_generated_question_difficulty(
+
+
+                generated_data=generated_data,
+
+
+                blueprint=blueprint,
+
+
+            )
+
+
+            print("STEP 5: Validating generated questions...")
+
+            generated_data = balance_correct_answer_positions(
+                generated_data
+            )
+
+            questions = validate_generated_questions(
+                generated_data,
+                blueprint,
+                request.experience_level,
+            )
+
+            print("STEP 6: Running independent quality evaluation...")
+
+            evaluation = evaluate_question_quality(
+                request=request,
+                resume_data=resume_data,
+                role_analysis=role_analysis,
+                blueprint=blueprint,
+                questions=questions,
+            )
+
+            if evaluation["approved"] is True:
+
+                print("SUCCESS: All 10 questions approved.")
+
+                return QuestionGenerationResponse(
+                    target_role=request.target_role,
+                    experience_level=request.experience_level,
+                    total_questions=10,
+                    questions=questions,
                 )
 
-                print(
-                    f"Question generation successful "
-                    f"on attempt {attempt}."
-                )
+            previous_feedback = json.dumps(
+                evaluation["issues"],
+                indent=2,
+            )
 
-                return result
+            print(
+                "Quality evaluation rejected the questions. "
+                "Regenerating..."
+            )
 
-            except (
-                json.JSONDecodeError,
-                ValidationError,
-                ValueError
-            ) as error:
+        except Exception as error:
 
-                last_error = str(error)
+            previous_feedback = str(error)
 
-                print(
-                    f"Validation failed on attempt {attempt}: "
-                    f"{last_error}"
-                )
+            print(
+                f"Generation attempt {attempt} failed: {error}"
+            )
 
-        raise RuntimeError(
-            f"Question generation failed after "
-            f"{self.MAX_RETRIES} attempts. "
-            f"Last error: {last_error}"
-        )
+    raise RuntimeError(
+        "Unable to generate 10 validated and quality-approved "
+        "questions after "
+        f"{MAX_GENERATION_ATTEMPTS} attempts. "
+        f"Last feedback: {previous_feedback}"
+    )
+
+
+
+
+def enforce_generated_question_difficulty(generated_data: dict, blueprint: dict) -> dict:
+    """Apply planned difficulty to every generated question."""
+
+    questions = generated_data.get("questions")
+    planned = blueprint.get("question_blueprint", [])
+
+    if not isinstance(questions, list) or len(questions) != 10:
+        raise ValueError("Gemini must generate exactly 10 questions.")
+
+    if len(planned) != 10:
+        raise ValueError("Blueprint must contain exactly 10 questions.")
+
+    planned_by_number = {
+        index: item for index, item in enumerate(planned, start=1)
+    }
+
+    seen = set()
+
+    for question in questions:
+        if not isinstance(question, dict):
+            raise ValueError("Invalid generated question.")
+
+        try:
+            number = int(question.get("question_number"))
+        except (TypeError, ValueError):
+            raise ValueError("Invalid generated question number.")
+
+        if number not in planned_by_number or number in seen:
+            raise ValueError(f"Invalid or duplicate question number: {number}")
+
+        expected = planned_by_number[number].get("difficulty")
+
+        if expected not in ("Basic", "Intermediate", "Difficult"):
+            raise ValueError(
+                f"Invalid blueprint difficulty for question {number}: {expected}"
+            )
+
+        question["question_number"] = number
+        question["difficulty"] = expected
+        seen.add(number)
+
+    if seen != set(range(1, 11)):
+        raise ValueError("Generated question numbers must be 1 through 10.")
+
+    return generated_data
+
+
+class QuestionGenerationService:
+
+    def generate_questions(self, request):
+        return generate_questions(request)
 
 
 question_generation_service = QuestionGenerationService()
